@@ -1,108 +1,104 @@
-"""Launch-scalp paper-trading strategy for the Pump.fun 6H Paper Sprint
-(Dec 17 round).
+"""A launch-scalp bot for the Pump.fun 6H Paper Sprint, Dec 17 round.
 
-Idea, calibrated on the kit's dev window (128k events, 1222 new curves):
-most new bonding curves die flat, but the ones that catch a bid rise fast
-in their first trades, and the demand shows up before the price does.
-The first few trades separate the runners from the dead coins: coins
-whose opening buys already total >= 6 SOL within their first 5 trades
-are the ones worth riding, while the price is still within +50% of
-creation -- the same demand signal read before the price has run away.
+What the bot bets on: a fresh bonding curve either catches a bid in its
+first handful of trades or it never does. On the kit's dev window (about
+128k events, 1222 new curves) the coins whose opening buys already add
+up to 6 SOL inside their first five trades are the only ones worth
+touching, and only while their price has not yet run more than 50% past
+where the curve was created. The demand arrives before the price does,
+so the bot buys the demand, not the move.
 
-The edge is small and the fees are not: a 0.15 SOL buy pays ~125 bps of
-protocol + creator fees plus a fixed tx fee each way, so a round trip
-needs roughly +3% just to break even. Two things keep the run above
-water on the dev window:
+Why the holding period is two slots: the round trip is expensive. A
+0.15 SOL buy pays 95 bps protocol plus 30 bps creator on the quote, and
+the same again on the way out, plus a fixed 5,000 + 100,000 lamports of
+tx fees per order -- about 3% of the ticket before the price has moved
+at all. A sweep of the maximum holding time over 20, 10, 8, 5, 3, 2 and
+1 slots on the dev window improved the result at every step down to 2
+slots and got worse again at 1: at 2 slots the bot is a pure opening
+scalp, in on the burst and gone before the dump, with a 28.6% win rate
+and the few genuine runners paying for the losers. Take profit sits at
++30% and the stop loss at -8%, with a trailing stop 10% below the peak
+once the trade is 10% up, but in practice the two-slot age-out does
+most of the exiting.
 
-1. Entries are full size only (0.15 SOL, capped at 90% of the harness's
-   1%-of-real-reserve per-batch buy cap, never under the 0.01 SOL
-   round-trip minimum). Half-size entries were tried and lost more: the
-   fee is mostly proportional, so a smaller ticket keeps the fee and
-   shrinks the win.
-2. Exits are fast. Take profit +30%, stop loss -8%, trailing stop -10%
-   from the peak once up 10% -- but the binding exit is the age-out:
-   a position is sold once it is more than 2 slots old. Sweeps over
-   the age-out (20 / 10 / 8 / 5 / 3 / 2 / 1 slots) showed the run
-   improving monotonically down to 2 slots and falling again at 1:
-   at 2 slots the bot is a pure launch scalp -- in on the opening
-   burst, out before the dump -- and the win rate rises to ~29% with
-   the winners (the few real runners) paying for the losers.
+Two pieces of plumbing matter more than the signal:
 
-Two mechanics the strategy has to respect, learned on the dev replay:
+* A curve whose real reserves have collapsed to almost nothing cannot
+  be sold out of: a full sell would pay out more quote than the curve
+  holds, the harness refuses it for size, and the slot stays occupied
+  until the run ends. Exits therefore sell in chunks, each chunk sized
+  so the quote it draws stays under 90% of the real reserves, and the
+  rest drains over the following batches.
+* The harness judges orders against the recorded reserves shifted by
+  the bot's own net flow into the curve. The shim hands the bot a mix
+  of recorded and shifted numbers, so the bot tracks the recorded
+  reserves itself, tracks its own net flow from its fills, and rebuilds
+  the shifted reserves with the same scaling the harness uses, for
+  pricing, sizing and exits alike.
 
-1. A coin whose real reserves collapse to ~0 leaves a position that
-   cannot be sold at all: a full sell pays out more quote than the
-   curve holds, so the harness refuses it for size, and the dead slot
-   blocks new entries until the run flattens. So exits drain a
-   position in chunks sized so each chunk's quote stays under the real
-   reserves, freeing the slot over a few batches instead of never.
-2. The reserves the harness judges an order against are the recorded
-   reserves shifted by the bot's own net flow into the curve. The
-   protocol shim's curves mix recorded and shifted values, so this
-   strategy keeps its own recorded reserves per mint plus its own net
-   flow (from its fills), and recomputes the shifted reserves exactly
-   the way the harness does, for pricing, sizing and exits.
+Dev replay (kit ``grade-local``): net **+0.0407 SOL** across 49 round
+trips on 44 distinct coins, worst drawdown 0.0055, 28.6% of trips
+profitable -- above holding cash (0 SOL) and above the equal-weight
+house baseline (-0.0193 SOL on the same window).
 
-Dev replay (kit ``grade-local``): net **+0.0407 SOL** over 49 round
-trips (44 distinct coins), max drawdown 0.0055, win rate 28.6% -- above
-the hold-cash baseline (0 SOL) and the equal-weight house baseline
-(-0.0193 SOL on the same window).
-
-All prices are exact rational ratios of reserves (Fraction), all
-iteration follows first-seen order, and nothing reads the clock, the
-environment or unseeded randomness, so two runs agree byte for byte.
+Determinism: prices are exact fractions of reserve ratios, every loop
+follows first-seen order, and the code never reads the clock, the
+environment, or unseeded randomness, so two runs agree byte for byte.
 """
 
 from fractions import Fraction
 
-LAMPORTS_PER_SOL = 1_000_000_000
-TARGET_BUY_LAMPORTS = 150_000_000  # 0.15 SOL
-MIN_BUY_LAMPORTS = 10_000_000  # 0.01 SOL, the round-trip minimum
-MAX_POSITIONS = 5
+LAMPORTS_PER_SOL = 10**9
+TICKET_LAMPORTS = 150_000_000  # 0.15 SOL per entry
+FLOOR_LAMPORTS = 10_000_000  # 0.01 SOL: smallest round trip worth doing
+MAX_OPEN = 5
 
-MIN_TRADES = 3
-# Launch entry: within the first LAUNCH_TRADES_MAX trades, once the
-# opening buys already total LAUNCH_VOL, while the price is still
-# within LAUNCH_CAP of the creation price.
-LAUNCH_TRADES_MAX = 5
-LAUNCH_VOL_LAMPORTS = 6_000_000_000  # 6 SOL of buys in the opening trades
-LAUNCH_CAP_NUM = 150  # price <= 150% of creation price
-LAUNCH_CAP_DEN = 100
-# Full size from LAUNCH_VOL_FULL; below it the entry takes TIER2_SIZE
-# of the usual size. Tuned to equal LAUNCH_VOL, so every entry that
-# clears the volume bar is full size.
-LAUNCH_VOL_FULL_LAMPORTS = 6_000_000_000
-TIER2_SIZE_NUM = 1
-TIER2_SIZE_DEN = 4
-# Minimum real SOL reserve a coin must have before it is bought.
-MIN_REAL_RESERVE_LAMPORTS = 0  # 0 = off
-# Minimum cumulative buy volume (lamports of quote) since creation.
-MIN_BUY_VOLUME_LAMPORTS = 0  # 0 = off
+# A curve must have printed this many trades before it can be bought.
+MIN_TAPE = 3
+# The launch window: buy inside the first OPEN_TRADES trades, once the
+# opening buys total at least OPEN_BUY_SOL, while the price is no more
+# than OPEN_CAP above the creation price.
+OPEN_TRADES = 5
+OPEN_BUY_SOL = 6
+OPEN_CAP_NUM = 150
+OPEN_CAP_DEN = 100
+# Entries at or above FULL_SOL take the full ticket; between OPEN_BUY_SOL
+# and FULL_SOL they take SMALL_SHARE of it. Both bars sit at 6 SOL, so
+# every entry that qualifies is a full ticket.
+FULL_SOL = 6
+SMALL_SHARE_NUM = 1
+SMALL_SHARE_DEN = 4
+# Reserve floors, both off (0): the launch filter already keeps the bot
+# off curves too thin to exit.
+MIN_REAL_LAMPORTS = 0
+MIN_BUY_LAMPORTS = 0
 
-TAKE_PROFIT_NUM = 130  # +30%
-TAKE_PROFIT_DEN = 100
-STOP_LOSS_NUM = 92  # -8%
-STOP_LOSS_DEN = 100
-TRAIL_ARM_NUM = 110  # trailing stop arms once up 10%
-TRAIL_ARM_DEN = 100
-TRAIL_DROP_NUM = 90  # sell when 10% under the peak
-TRAIL_DROP_DEN = 100
-MAX_AGE_SLOTS = 2  # age out: the launch scalp exits fast
+# Exits, as fractions of the entry price.
+WIN_NUM = 130  # take profit at +30%
+WIN_DEN = 100
+LOSS_NUM = 92  # stop loss at -8%
+LOSS_DEN = 100
+TRAIL_ON_NUM = 110  # trailing stop arms once 10% up
+TRAIL_ON_DEN = 100
+TRAIL_OFF_NUM = 90  # ...and fires 10% below the peak
+TRAIL_OFF_DEN = 100
+# The scalp's real exit: sell once the position is older than this many
+# slots past its fill.
+MAX_HOLD_SLOTS = 2
 
-BUY_SLIPPAGE_BPS = 500
-SELL_SLIPPAGE_BPS = 1000
-# An exit sell's curve quote stays under this share of the real
-# reserves, so it is never refused for size.
-SELL_RESERVE_SHARE_NUM = 90
-SELL_RESERVE_SHARE_DEN = 100
+BUY_SLIP_BPS = 500
+SELL_SLIP_BPS = 1000
+# Each exit chunk's quote stays under this share of the real reserves.
+EXIT_SHARE_NUM = 90
+EXIT_SHARE_DEN = 100
 
 
-def _shifted(rec, off):
-    """Recorded reserves shifted by the bot's net flow, exactly as the
-    harness's offsetReserves does: the shift is scaled down alike when
-    it would take a real reserve below zero."""
-    vq, vt, rq, rt = rec
-    oq, ot = off
+def _apply_offset(book, drift):
+    """Shift recorded reserves by the bot's net flow, the way the
+    harness's offsetReserves does: the shift is scaled down in the same
+    proportion when it would push a real reserve below zero."""
+    vq, vt, rq, rt = book
+    oq, ot = drift
     num, den = 1, 1
     if ot > rt:
         num, den = rt, ot
@@ -118,8 +114,9 @@ def _shifted(rec, off):
     return (vq + q, vt - t, rq + q, rt - t)
 
 
-def _price(res):
-    """SOL per token as an exact Fraction, or None when unknowable."""
+def _quote_per_token(res):
+    """SOL per token as an exact Fraction, or None if the curve cannot
+    be priced from these reserves."""
     vq, vt, _rq, _rt = res
     if vt <= 0 or vq <= 0:
         return None
@@ -127,153 +124,160 @@ def _price(res):
 
 
 class Strategy:
-    def __init__(self):
-        # mint -> creation price (Fraction), first seen at CreateEvent or first trade
-        self.create_price = {}
-        # mint -> [buys, sells] seen so far
-        self.flow = {}
-        # mint -> [vq, vt, rq, rt] recorded reserves, latest known
-        self.rec = {}
-        # mint -> [quote, tokens] net flow of the bot's own fills
-        self.offset = {}
-        # mint -> highest price (Fraction) seen since creation
-        self.peak_price = {}
-        # mint -> cumulative buy quote (lamports) since creation
-        self.buy_volume = {}
-        # mint -> {"entry": Fraction, "slot": int, "peak": Fraction}
-        self.entries = {}
-        # mints with a buy awaiting its fill
-        self.pending_buy_mints = set()
-        # mints with a sell awaiting its fill
-        self.pending_sells = set()
+    """Keeps the tape per mint and decides one batch at a time."""
 
-    # -- bookkeeping ---------------------------------------------------
-    def _record_events(self, batch):
+    def __init__(self):
+        # mint -> price at creation (Fraction), from the CreateEvent or
+        # the first trade seen
+        self.born_price = {}
+        # mint -> [buy trades, sell trades] so far
+        self.tape = {}
+        # mint -> [vq, vt, rq, rt] recorded reserves, latest seen
+        self.books = {}
+        # mint -> [quote, tokens] the bot's own net flow, from its fills
+        self.drift = {}
+        # mint -> highest price (Fraction) since creation
+        self.high_water = {}
+        # mint -> buy quote (lamports) since creation
+        self.bought_lamports = {}
+        # mint -> {"entry": Fraction, "slot": int, "peak": Fraction}
+        self.open_entries = {}
+        # mints with a buy order still awaiting its fill
+        self.awaiting_buy = set()
+        # mints with a sell order still awaiting its fill
+        self.awaiting_sell = set()
+
+    def on_batch(self, state, batch):
+        self._note_events(batch)
+        self._note_fills(state, batch)
+        orders = self._close_positions(state, batch)
+        orders.extend(self._open_positions(state, batch))
+        return orders
+
+    # -- tape ----------------------------------------------------------
+    def _note_events(self, batch):
         for event in batch["events"]:
             kind = event["event"]
             mint = event["mint"]
             if kind == "CreateEvent":
                 vt = int(event["virtual_token_reserves"])
                 vq = int(event["virtual_quote_reserves"])
-                if mint not in self.create_price and vt > 0 and vq > 0:
-                    self.create_price[mint] = Fraction(vq, vt)
-                self.rec[mint] = [vq, vt, int(event["real_token_reserves"]), 0]
+                if mint not in self.born_price and vt > 0 and vq > 0:
+                    self.born_price[mint] = Fraction(vq, vt)
+                self.books[mint] = [vq, vt, int(event["real_token_reserves"]), 0]
                 continue
             if kind == "TradeEvent":
-                counts = self.flow.setdefault(mint, [0, 0])
+                tally = self.tape.setdefault(mint, [0, 0])
                 if event["is_buy"]:
-                    counts[0] += 1
-                    self.buy_volume[mint] = self.buy_volume.get(mint, 0) + int(
-                        event["quote_amount"]
-                    )
+                    tally[0] += 1
+                    self.bought_lamports[mint] = self.bought_lamports.get(
+                        mint, 0
+                    ) + int(event["quote_amount"])
                 else:
-                    counts[1] += 1
-                rec = [
+                    tally[1] += 1
+                self.books[mint] = [
                     int(event["virtual_quote_reserves"]),
                     int(event["virtual_token_reserves"]),
                     int(event["real_quote_reserves"]),
                     int(event["real_token_reserves"]),
                 ]
-                self.rec[mint] = rec
-                price_now = _price(rec)
-                if price_now is not None:
-                    if mint not in self.create_price:
-                        self.create_price[mint] = price_now
-                    peak = self.peak_price.get(mint)
-                    if peak is None or price_now > peak:
-                        self.peak_price[mint] = price_now
+                now = _quote_per_token(self.books[mint])
+                if now is not None:
+                    if mint not in self.born_price:
+                        self.born_price[mint] = now
+                    high = self.high_water.get(mint)
+                    if high is None or now > high:
+                        self.high_water[mint] = now
 
-    def _shifted_reserves(self, mint):
-        rec = self.rec.get(mint)
-        if rec is None:
+    def _live_reserves(self, mint):
+        book = self.books.get(mint)
+        if book is None:
             return None
-        return _shifted(rec, self.offset.get(mint, [0, 0]))
+        return _apply_offset(book, self.drift.get(mint, [0, 0]))
 
     # -- fills ---------------------------------------------------------
-    def _apply_fills(self, state, batch):
+    def _note_fills(self, state, batch):
         for fill in batch["fills"]:
             mint = fill["mint"]
             cid = fill["client_id"]
-            if fill["side"] == "buy" and mint in self.pending_buy_mints:
-                self.pending_buy_mints.discard(mint)
+            if fill["side"] == "buy" and mint in self.awaiting_buy:
+                self.awaiting_buy.discard(mint)
                 if fill["status"] == "filled":
                     tokens = int(fill["token_amount"])
                     quote = int(fill["quote_lamports"])
                     fee = int(fill["fee_lamports"])
                     if tokens > 0 and quote > 0:
-                        price = Fraction(quote, tokens)
-                        self.entries[mint] = {
-                            "entry": price,
+                        self.open_entries[mint] = {
+                            "entry": Fraction(quote, tokens),
                             "slot": int(fill["slot"]),
-                            "peak": price,
+                            "peak": Fraction(quote, tokens),
                         }
-                    off = self.offset.setdefault(mint, [0, 0])
-                    off[0] += quote - fee  # curve quote the buy moved
-                    off[1] += tokens
+                    flow = self.drift.setdefault(mint, [0, 0])
+                    flow[0] += quote - fee  # quote the buy moved
+                    flow[1] += tokens
             elif fill["side"] == "sell":
-                if mint in self.pending_sells:
-                    self.pending_sells.discard(mint)
+                if mint in self.awaiting_sell:
+                    self.awaiting_sell.discard(mint)
                 if fill["status"] == "filled" and not cid.startswith("_writeoff"):
                     # A harness close (_complete/_flatten) moves the
                     # curve like a sell; a writeoff does not.
                     tokens = int(fill["token_amount"])
                     quote = int(fill["quote_lamports"])
                     fee = int(fill["fee_lamports"])
-                    off = self.offset.setdefault(mint, [0, 0])
-                    off[0] -= quote + fee
-                    off[1] -= tokens
+                    flow = self.drift.setdefault(mint, [0, 0])
+                    flow[0] -= quote + fee
+                    flow[1] -= tokens
 
     # -- exits ---------------------------------------------------------
-    def _exits(self, state, batch):
+    def _close_positions(self, state, batch):
         orders = []
         for mint, holding in state.positions.items():
-            if mint in self.pending_sells:
+            if mint in self.awaiting_sell:
                 continue
             curve = state.curves.get(mint)
             if curve is None or curve.complete:
                 continue
-            res = self._shifted_reserves(mint)
+            res = self._live_reserves(mint)
             if res is None:
                 continue
-            price = _price(res)
+            price = _quote_per_token(res)
             if price is None:
                 continue
-            entry = self.entries.get(mint)
+            entry = self.open_entries.get(mint)
             if entry is None:
-                # Fall back to the position's cost basis.
+                # No fill on record: fall back to the cost basis.
                 tokens = holding.token_amount
                 if tokens <= 0:
                     continue
-                entry_price = Fraction(holding.cost_lamports, tokens)
-                entry = {"entry": entry_price, "slot": state.slot, "peak": entry_price}
-                self.entries[mint] = entry
+                basis = Fraction(holding.cost_lamports, tokens)
+                entry = {"entry": basis, "slot": state.slot, "peak": basis}
+                self.open_entries[mint] = entry
             if price > entry["peak"]:
                 entry["peak"] = price
             base = entry["entry"]
-            sell = False
-            if price * TAKE_PROFIT_DEN >= base * TAKE_PROFIT_NUM:
-                sell = True  # +30% take profit
-            elif price * STOP_LOSS_DEN <= base * STOP_LOSS_NUM:
-                sell = True  # -8% stop loss
-            elif state.slot - entry["slot"] > MAX_AGE_SLOTS:
-                sell = True  # age out: the scalp exits fast
+            close = False
+            if price * WIN_DEN >= base * WIN_NUM:
+                close = True  # +30% take profit
+            elif price * LOSS_DEN <= base * LOSS_NUM:
+                close = True  # -8% stop loss
+            elif state.slot - entry["slot"] > MAX_HOLD_SLOTS:
+                close = True  # age out: the scalp exits fast
             elif (
-                entry["peak"] * TRAIL_ARM_DEN >= base * TRAIL_ARM_NUM
-                and price * TRAIL_DROP_DEN <= entry["peak"] * TRAIL_DROP_NUM
+                entry["peak"] * TRAIL_ON_DEN >= base * TRAIL_ON_NUM
+                and price * TRAIL_OFF_DEN <= entry["peak"] * TRAIL_OFF_NUM
             ):
-                sell = True  # trailing stop, 10% under the peak
-            if sell:
-                # Size the sell so its curve quote stays under the real
-                # reserves: a full sell of a big position on a thin curve
-                # is refused for size, and the slot stays blocked. Sell
-                # what fits (q(t) = t*vq/(vt+t) <= share*rq  ->  t <=
-                # share*rq*vt/(vq-share*rq)); the rest drains next batch.
-                # A chunk whose proceeds would not even cover its tx fee
-                # several times over is not worth sending: leave the dust
-                # for the run's flatten instead of bleeding fees on it.
+                close = True  # trailing stop, 10% under the peak
+            if close:
+                # Sell only what fits under the real reserves, so the
+                # order is never refused for size: for q(t) =
+                # t*vq/(vt+t) <= share*rq, t <= share*rq*vt/(vq-share*rq).
+                # Whatever is left drains on the next batches. And a
+                # chunk whose proceeds would not cover its own tx fee
+                # several times over is not worth sending: leave the
+                # dust for the run's flatten instead of bleeding fees.
                 tokens = holding.token_amount
                 vq, vt, rq, _rt = res
-                share_q = (rq * SELL_RESERVE_SHARE_NUM) // SELL_RESERVE_SHARE_DEN
+                share_q = (rq * EXIT_SHARE_NUM) // EXIT_SHARE_DEN
                 if vq > share_q and vt > 0 and rq > 0:
                     room = (share_q * vt) // (vq - share_q)
                     if room < tokens:
@@ -288,18 +292,18 @@ class Strategy:
                         "side": "sell",
                         "mint": mint,
                         "token_amount": tokens,
-                        "max_slippage_bps": SELL_SLIPPAGE_BPS,
+                        "max_slippage_bps": SELL_SLIP_BPS,
                     }
                 )
-                self.pending_sells.add(mint)
+                self.awaiting_sell.add(mint)
         return orders
 
     # -- entries -------------------------------------------------------
-    def _entries(self, state, batch):
+    def _open_positions(self, state, batch):
         orders = []
-        if state.committed_position_count() >= MAX_POSITIONS:
+        if state.committed_position_count() >= MAX_OPEN:
             return orders
-        free_cash = state.free_cash_lamports()
+        cash = state.free_cash_lamports()
         tx_fee = state.tx_fee_lamports()
         for event in batch["events"]:
             if event["event"] != "TradeEvent":
@@ -308,71 +312,65 @@ class Strategy:
             curve = state.curves.get(mint)
             if curve is None or curve.complete:
                 continue
-            counts = self.flow.get(mint, [0, 0])
-            if state.committed_position_count() >= MAX_POSITIONS:
+            tally = self.tape.get(mint, [0, 0])
+            if state.committed_position_count() >= MAX_OPEN:
                 break
-            if mint in state.positions or mint in self.pending_sells:
+            if mint in state.positions or mint in self.awaiting_sell:
                 continue
-            if mint in self.pending_buy_mints:
+            if mint in self.awaiting_buy:
                 continue
             if any(
                 p.order["mint"] == mint and p.order["side"] == "buy"
                 for p in state.pending.values()
             ):
                 continue
-            if curve.trades < MIN_TRADES:
+            if curve.trades < MIN_TAPE:
                 continue
-            res = self._shifted_reserves(mint)
+            res = self._live_reserves(mint)
             if res is None:
                 continue
-            if res[2] < MIN_REAL_RESERVE_LAMPORTS:
+            if res[2] < MIN_REAL_LAMPORTS:
                 continue  # too thin to ever sell out of again
-            if counts[0] <= counts[1]:
+            if tally[0] <= tally[1]:
                 continue  # need buy pressure, not just a price print
-            price = _price(res)
+            price = _quote_per_token(res)
             if price is None:
                 continue
-            p0 = self.create_price.get(mint)
-            if p0 is None:
+            born = self.born_price.get(mint)
+            if born is None:
                 continue
-            # Launch entry: within the first trades, once the opening
-            # buys already total LAUNCH_VOL, while the price is still
-            # within LAUNCH_CAP of creation.
-            if curve.trades > LAUNCH_TRADES_MAX:
-                continue  # the launch window has passed
-            if self.buy_volume.get(mint, 0) < LAUNCH_VOL_LAMPORTS:
-                continue  # the opening tape shows too little demand
-            if price * LAUNCH_CAP_DEN > p0 * LAUNCH_CAP_NUM:
-                continue  # already ran away; do not chase the top
-            size_num, size_den = 1, 1  # full size unless a tier says otherwise
-            if self.buy_volume.get(mint, 0) < LAUNCH_VOL_FULL_LAMPORTS:
-                size_num, size_den = TIER2_SIZE_NUM, TIER2_SIZE_DEN
-            if self.buy_volume.get(mint, 0) < MIN_BUY_VOLUME_LAMPORTS:
-                continue  # the move rode on too little real demand
-            cap = (res[2] * 100) // 10_000  # 1% of real reserves
-            size = min(TARGET_BUY_LAMPORTS, (cap * 9) // 10)
-            size = (size * size_num) // size_den
-            if size < MIN_BUY_LAMPORTS:
+            # The launch window has passed, the opening tape is too
+            # thin, or the price already ran away: do not chase.
+            if curve.trades > OPEN_TRADES:
                 continue
-            if free_cash < size + tx_fee:
+            bought = self.bought_lamports.get(mint, 0)
+            if bought < OPEN_BUY_SOL * LAMPORTS_PER_SOL:
+                continue
+            if price * OPEN_CAP_DEN > born * OPEN_CAP_NUM:
+                continue
+            if bought < MIN_BUY_LAMPORTS:
+                continue
+            share_num, share_den = 1, 1  # full ticket by default
+            if bought < FULL_SOL * LAMPORTS_PER_SOL:
+                share_num, share_den = SMALL_SHARE_NUM, SMALL_SHARE_DEN
+            # One batch's buys are capped at 1% of the real reserves.
+            cap = (res[2] * 100) // 10_000
+            size = min(TICKET_LAMPORTS, (cap * 9) // 10)
+            size = (size * share_num) // share_den
+            if size < FLOOR_LAMPORTS:
+                continue
+            if cash < size + tx_fee:
                 continue
             orders.append(
                 {
                     "side": "buy",
                     "mint": mint,
                     "quote_lamports": size,
-                    "max_slippage_bps": BUY_SLIPPAGE_BPS,
+                    "max_slippage_bps": BUY_SLIP_BPS,
                 }
             )
-            self.pending_buy_mints.add(mint)
-            free_cash -= size + tx_fee
+            self.awaiting_buy.add(mint)
+            cash -= size + tx_fee
             if len(orders) >= 16:
                 break
-        return orders
-
-    def on_batch(self, state, batch):
-        self._record_events(batch)
-        self._apply_fills(state, batch)
-        orders = self._exits(state, batch)
-        orders.extend(self._entries(state, batch))
         return orders

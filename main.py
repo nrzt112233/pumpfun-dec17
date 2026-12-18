@@ -1,8 +1,9 @@
-"""Entrypoint for the Pump.fun 6H Paper Sprint (Dec 17) bot.
+"""Run the Dec 17 Pump.fun paper-trading bot.
 
-The grader runs this as ``python3 -P -s /bot/main.py``. The strategy
-lives in strategy.py; the wire protocol lives in vendor/makefun_bot.py
-(the kit's Python shim, copied unchanged).
+The grader starts this file as ``python3 -P -s main.py``. All of the
+trading logic lives in strategy.py; vendor/makefun_bot.py is the kit's
+``agent-fun/replay/v2`` protocol shim, shipped unchanged, and it drives
+the loop: read a batch, ask the strategy for orders, send them back.
 """
 
 import os
@@ -15,11 +16,11 @@ sys.path.insert(0, os.path.join(_HERE, "vendor"))
 import makefun_bot  # noqa: E402
 from strategy import Strategy  # noqa: E402
 
-STRATEGY = Strategy()
+BOT = Strategy()
 
 
-def on_batch(state, batch):
-    return STRATEGY.on_batch(state, batch)
+def decide(state, batch):
+    return BOT.on_batch(state, batch)
 
 
-makefun_bot.run(on_batch)
+makefun_bot.run(decide)
